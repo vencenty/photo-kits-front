@@ -7,7 +7,7 @@ import { ArrowLeft, Plus, X, Minus, Upload, Home, CheckSquare, Loader2 } from 'l
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { useStore, EditState, type SimpleCropInfo } from '@/lib/store'
 import { CropInfo } from '@/lib/api'
-import { generatePhotoId, compressImage, getImageDimensions, mapCropModeToServer, mapCropModeFromServer, convertToJpeg } from '@/lib/utils'
+import { generatePhotoId, MAX_UPLOAD_BYTES, prepareUploadPhoto, mapCropModeToServer, mapCropModeFromServer } from '@/lib/utils'
 import { isOrderLocked as checkOrderLocked } from '@/lib/constants'
 import type { Image as ImageType } from '@/lib/store'
 import { PhotoPreviewCard } from '@/components/PhotoPreviewCard'
@@ -747,37 +747,15 @@ function UploadPageContent() {
       return
     }
 
-    // 文件大小限制：50MB
-    const MAX_FILE_SIZE = 50 * 1024 * 1024 // 50MB
-    const validFiles: File[] = []
-    const oversizedFiles: string[] = []
-    
-    for (let i = 0; i < files.length; i++) {
-      if (files[i].size > MAX_FILE_SIZE) {
-        oversizedFiles.push(files[i].name)
-      } else {
-        validFiles.push(files[i])
-      }
-    }
-    
-    // 提示用户有文件过大
-    if (oversizedFiles.length > 0) {
-      const fileList = oversizedFiles.slice(0, 5).join('\n')
-      const moreText = oversizedFiles.length > 5 ? `\n...等${oversizedFiles.length}个文件` : ''
-      alert(`以下文件超过50MB限制，已跳过：\n${fileList}${moreText}`)
-    }
-    
-    if (validFiles.length === 0) {
-      // 重置 input
-      if (fileInputRef.current) {
-        fileInputRef.current.value = ''
-      }
-      return
+    const regular: File[] = []
+    const oversized: File[] = []
+    const failed: string[] = []
+    const total = files.length
+    for (const file of Array.from(files)) {
+      if (file.size > MAX_UPLOAD_BYTES) oversized.push(file)
+      else regular.push(file)
     }
 
-    // 🎯 全局上传中弹层：从这里开始到所有图片上传完毕才关闭
-    const totalCount = validFiles.length
-    let completedCount = 0
     setIsUploading(true)
     const orderNo = getOrderNo()
     const specId = currentSession.specId
@@ -811,27 +789,13 @@ function UploadPageContent() {
     }
 
     // 单个文件的完整上传流程（包含：转换格式、压缩、上传 OSS、更新本地 & 同步后端）
-    const uploadSingleFile = async (file: File, index: number, total: number) => {
-      let currentFile = file
-      setUploadProgress(`处理中 ${index + 1}/${total}`)
+    const uploadSingleFile = async (file: File, index: number) => {
+      const action = file.size > MAX_UPLOAD_BYTES ? '正在压缩大图' : '处理中'
+      setUploadProgress(`${action} ${index + 1}/${total}`)
 
       try {
-        // 转换图片格式为 JPEG（如果需要）
-        try {
-          currentFile = await convertToJpeg(currentFile)
-        } catch (conversionError) {
-          console.error('图片格式转换失败:', conversionError)
-          alert(`"${file.name}" 格式转换失败，已跳过`)
-          return
-        }
-
+        const { currentFile, dimensions, dataUrl } = await prepareUploadPhoto(file)
         setUploadProgress(`上传中 ${index + 1}/${total}`)
-
-        // 获取原图尺寸
-        const dimensions = await getImageDimensions(currentFile)
-
-        // 压缩生成缩略图（用于显示）
-        const { dataUrl } = await compressImage(currentFile, 600, 0.85)
 
         // 判断是否需要旋转
         const needsRotation = shouldRotateImage(dimensions.width, dimensions.height)
@@ -967,48 +931,26 @@ function UploadPageContent() {
         }
       } catch (error) {
         console.error('处理图片失败:', error)
-      } finally {
-        // 更新已完成数量，并刷新全局提示文案
-        completedCount += 1
+        failed.push(file.name)
       }
     }
 
-    // 并发控制：限制同时上传的文件数量
-    const runWithConcurrency = async (filesToUpload: File[], maxConcurrent: number) => {
-      return new Promise<void>((resolve) => {
-        const total = filesToUpload.length
-        let currentIndex = 0
-        let activeCount = 0
-
-        const next = () => {
-          // 所有任务都已经分配且没有活动任务时，结束
-          if (currentIndex >= total) {
-            if (activeCount === 0) {
-              resolve()
-            }
-            return
-          }
-
-          const index = currentIndex++
-          activeCount++
-
-          uploadSingleFile(filesToUpload[index], index, total).finally(() => {
-            activeCount--
-            // 启动下一个任务
-            next()
-          })
-        }
-
-        const initial = Math.min(maxConcurrent, total)
-        for (let i = 0; i < initial; i++) {
-          next()
-        }
-      })
+    // 普通照片并发上传，大图逐张处理，避免手机同时解码多张大图。
+    let nextIndex = 0
+    const worker = async () => {
+      while (nextIndex < regular.length) {
+        const index = nextIndex++
+        await uploadSingleFile(regular[index], index)
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(MAX_CONCURRENT_UPLOADS, regular.length) }, worker))
+    for (const [index, file] of oversized.entries()) {
+      await uploadSingleFile(file, regular.length + index)
     }
 
-    // 按最大并发数执行上传任务
-    await runWithConcurrency(validFiles, MAX_CONCURRENT_UPLOADS)
-
+    if (failed.length) {
+      alert(`以下 ${failed.length} 张照片处理失败，请将它们另存为 JPG 后单独补传：\n${failed.join('\n')}`)
+    }
     setIsUploading(false)
     setUploadProgress('')
 
