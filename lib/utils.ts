@@ -232,6 +232,72 @@ export async function convertToJpeg(file: File): Promise<File> {
   })
 }
 
+export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+
+// 手机浏览器对单个画布的面积和可用内存限制更严格。
+async function encodePrintPhoto(img: HTMLImageElement, source: File) {
+  const width = img.naturalWidth
+  const height = img.naturalHeight
+  const pixelBudget = navigator.maxTouchPoints > 0 ? 16_000_000 : 48_000_000
+  let scale = Math.min(1, Math.sqrt(pixelBudget / (width * height)), 16384 / Math.max(width, height))
+  const canvas = document.createElement('canvas')
+  try {
+    // 每次都从原图绘制，避免反复压缩 JPEG。画布分配失败时也可降一级重试。
+    for (let attempt = 0; attempt < 4; attempt++, scale *= 0.8) {
+      canvas.width = Math.max(1, Math.round(width * scale))
+      canvas.height = Math.max(1, Math.round(height * scale))
+      const ctx = canvas.getContext('2d')
+      if (!ctx) continue
+      ctx.fillStyle = '#fff'
+      ctx.fillRect(0, 0, canvas.width, canvas.height)
+      ctx.imageSmoothingQuality = 'high'
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+      for (const quality of [0.95, 0.9, 0.85]) {
+        const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/jpeg', quality))
+        if (!blob || !blob.size || blob.type !== 'image/jpeg') break
+        if (blob.size <= MAX_UPLOAD_BYTES) {
+          const name = source.name.replace(/\.[^.]+$/, '') + '.jpg'
+          return {
+            currentFile: new File([blob], name, { type: blob.type, lastModified: source.lastModified }),
+            dimensions: { width: canvas.width, height: canvas.height },
+          }
+        }
+      }
+    }
+    throw new Error('无法生成符合上传限制的照片')
+  } finally {
+    canvas.width = canvas.height = 0
+  }
+}
+
+// 直接用临时 URL 解码，避免把整批冲印原图以 Base64 长期保存在内存中。
+export async function prepareUploadPhoto(file: File) {
+  const heic = /^image\/hei[cf]$/i.test(file.type) || /\.hei[cf]$/i.test(file.name)
+  const source = heic ? await convertToJpeg(file) : file
+  const url = URL.createObjectURL(source)
+  const preview = document.createElement('canvas')
+  try {
+    const img = await loadImage(url)
+    const preserve = /^(image\/jpe?g|image\/png)$/i.test(source.type) && source.size <= MAX_UPLOAD_BYTES
+    const result = preserve
+      ? { currentFile: source, dimensions: { width: img.naturalWidth, height: img.naturalHeight } }
+      : await encodePrintPhoto(img, source)
+    const { width, height } = result.dimensions
+    const scale = Math.min(1, 600 / Math.max(width, height))
+    preview.width = Math.max(1, Math.round(width * scale))
+    preview.height = Math.max(1, Math.round(height * scale))
+    const ctx = preview.getContext('2d')
+    if (!ctx) throw new Error('生成预览失败')
+    ctx.fillStyle = '#fff'
+    ctx.fillRect(0, 0, preview.width, preview.height)
+    ctx.drawImage(img, 0, 0, preview.width, preview.height)
+    return { ...result, dataUrl: preview.toDataURL('image/jpeg', 0.85) }
+  } finally {
+    preview.width = preview.height = 0
+    URL.revokeObjectURL(url)
+  }
+}
+
 // ==================== 裁剪相关 ====================
 
 /**
